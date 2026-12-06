@@ -7,6 +7,12 @@
 n8n_data/
 ollama_data/
 
+# Daily Mail Digest JSONL buffer (contains private email summaries)
+*.jsonl
+daily_emails.jsonl
+mail-digest/
+digest_data/
+
 # Logs & temporary files
 *.log
 logs/

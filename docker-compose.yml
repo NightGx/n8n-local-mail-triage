@@ -15,7 +15,7 @@ services:
       - EXECUTIONS_DATA_PRUNE=true
       - EXECUTIONS_DATA_MAX_AGE=168
       - EXECUTIONS_DATA_PRUNE_MAX_COUNT=5000
-      - NODE_FUNCTION_ALLOW_BUILTIN=tls,net
+      - NODE_FUNCTION_ALLOW_BUILTIN=tls,net,fs
       - N8N_BLOCK_ENV_ACCESS_IN_NODE=false
       - IMAP_HOST=${IMAP_HOST}
       - IMAP_PORT=${IMAP_PORT:-993}
@@ -23,6 +23,7 @@ services:
       - IMAP_PASSWORD=${IMAP_PASSWORD}
     volumes:
       - ./n8n_data:/home/node/.n8n
+      - /srv/data/mail-digest:/data/digest
     depends_on:
       - ollama-server
 

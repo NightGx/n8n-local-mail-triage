@@ -119,8 +119,9 @@ ssh_run_safe_shutdown() {
         log "Remote response: ${output}"
     fi
 
-    if [[ "${output}" == *"ABORT_HYPRLAND_ACTIVE"* ]] || [[ "${output}" == *"ABORT_LOCK_FILE"* ]]; then
-        log "Shutdown safely aborted (active graphical session or manual lock file present)."
+    # Any ABORT_* tag (LOCK_FILE, HYPRLAND_ACTIVE, GAME_ACTIVE, AUDIO_PLAYING) keeps the workstation online
+    if [[ "${output}" == *"ABORT_"* ]]; then
+        log "Shutdown safely aborted (${output##*ABORT_}: lock file, active user, running game or media playing)."
         return 0
     fi
 

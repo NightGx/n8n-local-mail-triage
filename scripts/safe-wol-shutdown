@@ -3,26 +3,51 @@
 # safe-wol-shutdown - Conditional shutdown guard running on Arch Linux.
 # Install at: /usr/local/bin/safe-wol-shutdown (chmod 755, owner root:root)
 # Sudoers rule: <user> ALL=(ALL) NOPASSWD: /usr/local/bin/safe-wol-shutdown
+#
+# Output tags (parsed by arch-power.sh on the Debian server, exit code 0):
+#   ABORT_LOCK_FILE        manual lock file /tmp/no-auto-shutdown present
+#   ABORT_HYPRLAND_ACTIVE  user active within the last 4 minutes (hypridle)
+#   ABORT_GAME_ACTIVE      a game is running (gamescope / Steam reaper / Wine)
+#   ABORT_AUDIO_PLAYING    a media player reports "Playing" via MPRIS
+# Otherwise the workstation is powered off.
 # ==============================================================================
 
-# 1. Abort shutdown if an active Hyprland or Wayland graphical session is running
-if pgrep -x Hyprland >/dev/null 2>&1; then
-    echo "ABORT_HYPRLAND_ACTIVE"
-    exit 0
-fi
+# Desktop user owning the Hyprland session (MPRIS players live on its D-Bus)
+DESKTOP_USER="night"
 
-for sock in /run/user/*/wayland-*; do
-    if [ -S "$sock" ]; then
-        echo "ABORT_HYPRLAND_ACTIVE"
-        exit 0
-    fi
-done
-
-# 2. Abort shutdown if a manual lock file exists
+# 1. Abort if a manual lock file exists
 if [ -f /tmp/no-auto-shutdown ]; then
     echo "ABORT_LOCK_FILE"
     exit 0
 fi
 
-# 3. No active graphical session or lock file: power off cleanly
-exec /usr/bin/systemctl poweroff
+# 2. Hyprland session running (auto-login): check idle state, games and media
+if pgrep -x Hyprland >/dev/null 2>&1; then
+    # /tmp/hypr-user-idle is created by hypridle after 240s of inactivity
+    # and removed on resume (see ~/.config/hypr/hypridle.conf)
+    if [ ! -f /tmp/hypr-user-idle ]; then
+        echo "ABORT_HYPRLAND_ACTIVE"
+        exit 0
+    fi
+
+    if pgrep -x "gamescope|reaper|wine64-preloader" >/dev/null 2>&1; then
+        echo "ABORT_GAME_ACTIVE"
+        exit 0
+    fi
+
+    # MPRIS is used instead of ALSA/PipeWire: browsers keep silent streams
+    # in RUNNING/[active] state, which caused false positives.
+    DESKTOP_UID="$(id -u "$DESKTOP_USER" 2>/dev/null)"
+    if [ -n "$DESKTOP_UID" ] && [ -S "/run/user/$DESKTOP_UID/bus" ]; then
+        if timeout 5 sudo -u "$DESKTOP_USER" \
+            DBUS_SESSION_BUS_ADDRESS="unix:path=/run/user/$DESKTOP_UID/bus" \
+            playerctl -a status 2>/dev/null | grep -q "^Playing$"; then
+            echo "ABORT_AUDIO_PLAYING"
+            exit 0
+        fi
+    fi
+fi
+
+# 3. All checks passed: reset the idle flag and power off
+rm -f /tmp/hypr-user-idle
+exec /usr/bin/systemctl poweroff -i
