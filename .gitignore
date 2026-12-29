@@ -25,6 +25,9 @@ logs/
 id_ed25519*
 id_rsa*
 
+# Local un-sanitized exports ready for n8n import
+local/
+
 # OS metadata
 .DS_Store
 Thumbs.db

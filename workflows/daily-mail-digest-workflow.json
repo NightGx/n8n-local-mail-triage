@@ -1,0 +1,466 @@
+{
+  "name": "Daily Mail Digest (n8n + Ollama VRAM Fallback + Discord)",
+  "description": null,
+  "active": false,
+  "isArchived": false,
+  "nodes": [
+    {
+      "parameters": {
+        "rule": {
+          "interval": [
+            {
+              "triggerAtHour": 21
+            }
+          ]
+        }
+      },
+      "type": "n8n-nodes-base.scheduleTrigger",
+      "typeVersion": 1.4,
+      "position": [
+        0,
+        0
+      ],
+      "id": "03056617-9a5f-4829-a829-1794bfb580a1",
+      "name": "Schedule Trigger"
+    },
+    {
+      "parameters": {
+        "jsCode": "// @ts-ignore\nconst fs = require('fs');\nconst filePath = '/data/digest/daily_emails.jsonl';\nconst processingPath = filePath + '.processing';\nconst MAX_AGE_MS = 24 * 60 * 60 * 1000;\n\n// 1. Rotation atomique : le fichier actif est renommé avant lecture.\n//    Le tri en temps réel (appendFileSync) recrée un fichier vierge dès le mail suivant.\n//    Si un ancien .processing subsiste (exécution précédente interrompue avant Discord),\n//    on y fusionne le nouveau lot ; le filtre 24h écarte ensuite les entrées périmées.\nif (fs.existsSync(filePath)) {\n  if (!fs.existsSync(processingPath)) {\n    fs.renameSync(filePath, processingPath);\n  } else {\n    const incomingPath = filePath + '.incoming';\n    fs.renameSync(filePath, incomingPath);\n    fs.appendFileSync(processingPath, fs.readFileSync(incomingPath, 'utf8'), 'utf8');\n    fs.unlinkSync(incomingPath);\n  }\n}\n\nif (!fs.existsSync(processingPath)) return []; // Aucun mail reçu : arrêt propre\n\nconst content = fs.readFileSync(processingPath, 'utf8').trim();\n\n/**\n * @typedef {{ timestamp: string, category: string, entity: string, summary: string, url: string | null, notified_realtime: boolean }} EmailEntry\n */\n\n/** @type {Record<string, EmailEntry[]>} */\nconst grouped = {\n  alert: [],\n  news: [],\n  promo: [],\n  facture: [],\n  jeux: [],\n  deleted: []\n};\n\n// 2. Garde-fou temporel : seules les entrées des dernières 24h sont conservées\nconst now = Date.now();\nlet kept = 0;\nlet skippedOld = 0;\n\nfor (const line of content ? content.split('\\n') : []) {\n  try {\n    /** @type {EmailEntry} */\n    const entry = JSON.parse(line);\n    if (entry.timestamp) {\n      const ts = Date.parse(entry.timestamp);\n      if (!Number.isNaN(ts) && now - ts > MAX_AGE_MS) {\n        skippedOld++;\n        continue;\n      }\n    }\n    const cat = grouped[entry.category] ? entry.category : 'news';\n    grouped[cat].push(entry);\n    kept++;\n  } catch (e) {}\n}\n\n// Rien de récent : on supprime le lot traité et on arrête sans réveiller l'Arch\nif (kept === 0) {\n  fs.unlinkSync(processingPath);\n  return [];\n}\n\nconst totalAlerts = grouped.alert.length;\nconst transmittedAlerts = grouped.alert.filter((a) => a.notified_realtime).length;\n\nreturn [{\n  json: {\n    date: new Date().toLocaleDateString('fr-FR'),\n    processingFile: processingPath,\n    stats: {\n      totalAlerts,\n      transmittedAlerts,\n      kept,\n      skippedOld\n    },\n    grouped\n  }\n}];\n"
+      },
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        220,
+        0
+      ],
+      "id": "b1f2c3d4-0001-4000-8000-000000000001",
+      "name": "Read Digest"
+    },
+    {
+      "parameters": {
+        "authentication": "privateKey",
+        "command": "sudo /opt/n8n-stack/arch-power.sh wake"
+      },
+      "type": "n8n-nodes-base.ssh",
+      "typeVersion": 1,
+      "position": [
+        440,
+        0
+      ],
+      "id": "b1f2c3d4-0002-4000-8000-000000000002",
+      "name": "Wake Up (WoL)",
+      "credentials": {
+        "sshPrivateKey": {
+          "id": "YOUR_SSH_CREDENTIAL_ID",
+          "name": "SSH Debian Host (WoL)"
+        }
+      },
+      "onError": "continueRegularOutput"
+    },
+    {
+      "parameters": {
+        "method": "POST",
+        "url": "http://192.168.1.XXX:11434/api/generate",
+        "sendBody": true,
+        "specifyBody": "json",
+        "jsonBody": "={\n  \"model\": \"qwen3:14b\",\n  \"stream\": false,\n  \"think\": false,\n  \"options\": {\n    \"temperature\": 0.2,\n    \"num_ctx\": 4096\n  },\n  \"prompt\": {{ JSON.stringify(\"Fais un résumé global ultra-court (3 à 5 lignes max en français, sous forme de paragraphe fluide sans listes à puces) des points importants de la journée à partir des emails suivants. Ne mentionne pas les catégories vides. Données : \" + JSON.stringify({ alertes: $('Read Digest').first().json.grouped.alert, news: $('Read Digest').first().json.grouped.news, jeux: $('Read Digest').first().json.grouped.jeux, factures: $('Read Digest').first().json.grouped.facture })) }}\n}",
+        "options": {
+          "timeout": 60000
+        }
+      },
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 4.5,
+      "position": [
+        1100,
+        0
+      ],
+      "id": "b1f2c3d4-0003-4000-8000-000000000003",
+      "name": "Prompt Synthèse",
+      "onError": "continueErrorOutput"
+    },
+    {
+      "parameters": {
+        "method": "POST",
+        "url": "http://192.168.1.XXX:11434/api/generate",
+        "sendBody": true,
+        "specifyBody": "json",
+        "jsonBody": "={\n  \"model\": \"qwen2.5:7b\",\n  \"stream\": false,\n  \"options\": {\n    \"temperature\": 0.2,\n    \"num_ctx\": 4096\n  },\n  \"prompt\": {{ JSON.stringify(\"Fais un résumé global ultra-court (3 à 5 lignes max en français, sous forme de paragraphe fluide sans listes à puces) des points importants de la journée à partir des emails suivants. Ne mentionne pas les catégories vides. Données : \" + JSON.stringify({ alertes: $('Read Digest').first().json.grouped.alert, news: $('Read Digest').first().json.grouped.news, jeux: $('Read Digest').first().json.grouped.jeux, factures: $('Read Digest').first().json.grouped.facture })) }}\n}",
+        "options": {
+          "timeout": 60000
+        }
+      },
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 4.5,
+      "position": [
+        1320,
+        160
+      ],
+      "id": "b1f2c3d4-0004-4000-8000-000000000004",
+      "name": "Prompt Synthèse Low Model",
+      "onError": "continueErrorOutput"
+    },
+    {
+      "parameters": {
+        "method": "POST",
+        "url": "http://ollama-server:11434/api/generate",
+        "sendBody": true,
+        "specifyBody": "json",
+        "jsonBody": "={\n  \"model\": \"qwen2.5:3b\",\n  \"stream\": false,\n  \"options\": {\n    \"temperature\": 0.2,\n    \"num_ctx\": 4096\n  },\n  \"prompt\": {{ JSON.stringify(\"Fais un résumé global ultra-court (3 à 5 lignes max en français, sous forme de paragraphe fluide sans listes à puces) des points importants de la journée à partir des emails suivants. Ne mentionne pas les catégories vides. Données : \" + JSON.stringify({ alertes: $('Read Digest').first().json.grouped.alert, news: $('Read Digest').first().json.grouped.news, jeux: $('Read Digest').first().json.grouped.jeux, factures: $('Read Digest').first().json.grouped.facture })) }}\n}",
+        "options": {
+          "timeout": 60000
+        }
+      },
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 4.5,
+      "position": [
+        1540,
+        320
+      ],
+      "id": "b1f2c3d4-0005-4000-8000-000000000005",
+      "name": "Prompt Synthèse Local Debian",
+      "onError": "continueRegularOutput"
+    },
+    {
+      "parameters": {
+        "authentication": "privateKey",
+        "command": "sudo /opt/n8n-stack/arch-power.sh shutdown"
+      },
+      "type": "n8n-nodes-base.ssh",
+      "typeVersion": 1,
+      "position": [
+        1760,
+        0
+      ],
+      "id": "b1f2c3d4-0006-4000-8000-000000000006",
+      "name": "Shutdown (WoL)",
+      "credentials": {
+        "sshPrivateKey": {
+          "id": "YOUR_SSH_CREDENTIAL_ID",
+          "name": "SSH Debian Host (WoL)"
+        }
+      },
+      "onError": "continueRegularOutput"
+    },
+    {
+      "parameters": {
+        "jsCode": "/** @type {any} */\nconst digest = $('Read Digest').first().json;\n\n// Récupère la synthèse par ordre de priorité (Arch 14B -> Arch 7B -> Debian local 3B)\n// Appels directs $('...') pour que le renommage auto à l'import n8n fonctionne toujours.\nlet rawResponse = \"\";\ntry {\n  const item = $('Prompt Synthèse').first();\n  if (item && item.json && !item.json.error && typeof item.json.response === \"string\") {\n    rawResponse = item.json.response;\n  }\n} catch (e) {}\n\nif (!rawResponse) {\n  try {\n    const item = $('Prompt Synthèse Low Model').first();\n    if (item && item.json && !item.json.error && typeof item.json.response === \"string\") {\n      rawResponse = item.json.response;\n    }\n  } catch (e) {}\n}\n\nif (!rawResponse) {\n  try {\n    const item = $('Prompt Synthèse Local Debian').first();\n    if (item && item.json && !item.json.error && typeof item.json.response === \"string\") {\n      rawResponse = item.json.response;\n    }\n  } catch (e) {}\n}\n\nconst llmSummary = rawResponse.replace(/<think>[\\s\\S]*?<\\/think>/g, '').trim();\n\n/** @type {Array<{name: string, value: string, inline: boolean}>} */\nconst fields = [];\n\n// 1. ALERTES (liste exhaustive de toutes les alertes avec statut de transmission)\nif (digest.grouped.alert && digest.grouped.alert.length > 0) {\n  const alertLines = digest.grouped.alert.map((/** @type {any} */ a) => {\n    const status = a.notified_realtime ? '✅' : '⚠️';\n    const link = a.url ? ` — [Lien](${a.url})` : '';\n    return `${status} **${a.entity}** : ${a.summary}${link}`;\n  }).join('\\n');\n\n  fields.push({\n    name: `Alertes (${digest.stats.totalAlerts} reçue(s) / ${digest.stats.transmittedAlerts} transmise(s))`,\n    value: alertLines.slice(0, 1020),\n    inline: false\n  });\n}\n\n// 2. NEWS\nif (digest.grouped.news && digest.grouped.news.length > 0) {\n  const newsLines = digest.grouped.news.map((/** @type {any} */ n) => {\n    const link = n.url ? ` — [Lien](${n.url})` : '';\n    return `• **${n.entity}** : ${n.summary}${link}`;\n  }).join('\\n');\n\n  fields.push({\n    name: `News (${digest.grouped.news.length})`,\n    value: newsLines.slice(0, 1020),\n    inline: false\n  });\n}\n\n// 3. JEUX\nif (digest.grouped.jeux && digest.grouped.jeux.length > 0) {\n  const jeuxLines = digest.grouped.jeux.map((/** @type {any} */ j) => {\n    const link = j.url ? ` — [Lien](${j.url})` : '';\n    return `• **${j.entity}** : ${j.summary}${link}`;\n  }).join('\\n');\n\n  fields.push({\n    name: `Jeux (${digest.grouped.jeux.length})`,\n    value: jeuxLines.slice(0, 1020),\n    inline: false\n  });\n}\n\n// 4. FACTURES\nif (digest.grouped.facture && digest.grouped.facture.length > 0) {\n  const facLines = digest.grouped.facture.map((/** @type {any} */ f) => {\n    const link = f.url ? ` — [Lien](${f.url})` : '';\n    return `• **${f.entity}** : ${f.summary}${link}`;\n  }).join('\\n');\n\n  fields.push({\n    name: `Factures (${digest.grouped.facture.length})`,\n    value: facLines.slice(0, 1020),\n    inline: false\n  });\n}\n\n// 5. PROMOS VALIDÉES\nif (digest.grouped.promo && digest.grouped.promo.length > 0) {\n  const promoLines = digest.grouped.promo.map((/** @type {any} */ p) => {\n    const link = p.url ? ` — [Lien](${p.url})` : '';\n    return `• **${p.entity}** : ${p.summary}${link}`;\n  }).join('\\n');\n\n  fields.push({\n    name: `Promos validées (${digest.grouped.promo.length})`,\n    value: promoLines.slice(0, 1020),\n    inline: false\n  });\n}\n\n// 6. MAILS SUPPRIMÉS\nif (digest.grouped.deleted && digest.grouped.deleted.length > 0) {\n  const delLines = digest.grouped.deleted.map((/** @type {any} */ d) => `• **${d.entity}** : ${d.summary}`).join('\\n');\n\n  fields.push({\n    name: `Mails supprimés (${digest.grouped.deleted.length})`,\n    value: delLines.slice(0, 1020),\n    inline: false\n  });\n}\n\nreturn [{\n  json: {\n    embed: {\n      title: `Récapitulatif Mails du ${digest.date}`,\n      description: llmSummary ? llmSummary.slice(0, 4000) : \"Résumé global des mails du jour :\",\n      color: 9287168,\n      timestamp: new Date().toISOString(),\n      fields: fields\n    }\n  }\n}];"
+      },
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        1980,
+        0
+      ],
+      "id": "b1f2c3d4-0007-4000-8000-000000000007",
+      "name": "Format Discord Digest Embed"
+    },
+    {
+      "parameters": {
+        "authentication": "webhook",
+        "options": {},
+        "embeds": {
+          "values": [
+            {
+              "inputMethod": "json",
+              "json": "={\n  \"title\": {{ JSON.stringify($json.embed.title) }},\n  \"description\": {{ JSON.stringify($json.embed.description) }},\n  \"color\": {{ $json.embed.color }},\n  \"timestamp\": {{ JSON.stringify($json.embed.timestamp) }},\n  \"fields\": {{ JSON.stringify($json.embed.fields) }}\n}"
+            }
+          ]
+        }
+      },
+      "type": "n8n-nodes-base.discord",
+      "typeVersion": 2,
+      "position": [
+        2200,
+        0
+      ],
+      "id": "60566893-d03a-4adf-871b-cc4b37cfdbf5",
+      "name": "Discord",
+      "webhookId": "YOUR_DISCORD_DIGEST_WEBHOOK_ID",
+      "credentials": {
+        "discordWebhookApi": {
+          "id": "YOUR_DISCORD_DIGEST_WEBHOOK_CREDENTIAL_ID",
+          "name": "Discord Daily Digest Webhook"
+        }
+      }
+    },
+    {
+      "parameters": {
+        "jsCode": "// @ts-ignore\nconst fs = require('fs');\n\n// 3. Nettoyage : exécuté uniquement après l'envoi réussi du récap sur Discord.\n//    En cas d'échec en amont, le .processing est conservé et fusionné au prochain Digest.\nconst processingPath = $('Read Digest').first().json.processingFile\n  || '/data/digest/daily_emails.jsonl.processing';\n\nlet removed = false;\nif (fs.existsSync(processingPath)) {\n  fs.unlinkSync(processingPath);\n  removed = true;\n}\n\nreturn [{ json: { cleaned: removed, file: processingPath } }];\n"
+      },
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        2420,
+        0
+      ],
+      "id": "b1f2c3d4-0008-4000-8000-000000000008",
+      "name": "Cleanup Digest"
+    },
+    {
+      "parameters": {
+        "jsCode": "const rawStdout = String($input.first().json.stdout || '');\nconst match = rawStdout.match(/ARCH_POWER_JSON=(\\{[^\\n\\r]+\\})/);\nlet probe = { tier: 'local', reason: 'missing_probe' };\nif (match) {\n  try {\n    const parsed = JSON.parse(match[1]);\n    const tier = ['14b', '7b', 'local'].includes(parsed.tier) ? parsed.tier : 'local';\n    probe = { ...parsed, tier };\n  } catch (e) {\n    probe = { tier: 'local', reason: 'invalid_probe_json' };\n  }\n}\nreturn [{ json: probe }];"
+      },
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        660,
+        0
+      ],
+      "id": "b1f2c3d4-0009-4000-8000-000000000009",
+      "name": "Select Model Tier"
+    },
+    {
+      "parameters": {
+        "rules": {
+          "values": [
+            {
+              "conditions": {
+                "options": {
+                  "caseSensitive": true,
+                  "leftValue": "",
+                  "typeValidation": "strict",
+                  "version": 3
+                },
+                "conditions": [
+                  {
+                    "id": "b1f2c3d4-0010-4000-8000-000000000010-cond-0",
+                    "leftValue": "={{ $json.tier }}",
+                    "rightValue": "14b",
+                    "operator": {
+                      "type": "string",
+                      "operation": "equals",
+                      "name": "filter.operator.equals"
+                    }
+                  }
+                ],
+                "combinator": "and"
+              },
+              "renameOutput": true,
+              "outputKey": "14b"
+            },
+            {
+              "conditions": {
+                "options": {
+                  "caseSensitive": true,
+                  "leftValue": "",
+                  "typeValidation": "strict",
+                  "version": 3
+                },
+                "conditions": [
+                  {
+                    "id": "b1f2c3d4-0010-4000-8000-000000000010-cond-1",
+                    "leftValue": "={{ $json.tier }}",
+                    "rightValue": "7b",
+                    "operator": {
+                      "type": "string",
+                      "operation": "equals",
+                      "name": "filter.operator.equals"
+                    }
+                  }
+                ],
+                "combinator": "and"
+              },
+              "renameOutput": true,
+              "outputKey": "7b"
+            },
+            {
+              "conditions": {
+                "options": {
+                  "caseSensitive": true,
+                  "leftValue": "",
+                  "typeValidation": "strict",
+                  "version": 3
+                },
+                "conditions": [
+                  {
+                    "id": "b1f2c3d4-0010-4000-8000-000000000010-cond-2",
+                    "leftValue": "={{ $json.tier }}",
+                    "rightValue": "local",
+                    "operator": {
+                      "type": "string",
+                      "operation": "equals",
+                      "name": "filter.operator.equals"
+                    }
+                  }
+                ],
+                "combinator": "and"
+              },
+              "renameOutput": true,
+              "outputKey": "local"
+            }
+          ]
+        },
+        "options": {}
+      },
+      "type": "n8n-nodes-base.switch",
+      "typeVersion": 3.4,
+      "position": [
+        880,
+        0
+      ],
+      "id": "b1f2c3d4-0010-4000-8000-000000000010",
+      "name": "Switch Model Tier"
+    }
+  ],
+  "connections": {
+    "Schedule Trigger": {
+      "main": [
+        [
+          {
+            "node": "Read Digest",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Read Digest": {
+      "main": [
+        [
+          {
+            "node": "Wake Up (WoL)",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Wake Up (WoL)": {
+      "main": [
+        [
+          {
+            "node": "Select Model Tier",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Prompt Synthèse": {
+      "main": [
+        [
+          {
+            "node": "Shutdown (WoL)",
+            "type": "main",
+            "index": 0
+          }
+        ],
+        [
+          {
+            "node": "Prompt Synthèse Low Model",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Prompt Synthèse Low Model": {
+      "main": [
+        [
+          {
+            "node": "Shutdown (WoL)",
+            "type": "main",
+            "index": 0
+          }
+        ],
+        [
+          {
+            "node": "Prompt Synthèse Local Debian",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Prompt Synthèse Local Debian": {
+      "main": [
+        [
+          {
+            "node": "Shutdown (WoL)",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Shutdown (WoL)": {
+      "main": [
+        [
+          {
+            "node": "Format Discord Digest Embed",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Format Discord Digest Embed": {
+      "main": [
+        [
+          {
+            "node": "Discord",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Discord": {
+      "main": [
+        [
+          {
+            "node": "Cleanup Digest",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Select Model Tier": {
+      "main": [
+        [
+          {
+            "node": "Switch Model Tier",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Switch Model Tier": {
+      "main": [
+        [
+          {
+            "node": "Prompt Synthèse",
+            "type": "main",
+            "index": 0
+          }
+        ],
+        [
+          {
+            "node": "Prompt Synthèse Low Model",
+            "type": "main",
+            "index": 0
+          }
+        ],
+        [
+          {
+            "node": "Prompt Synthèse Local Debian",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    }
+  },
+  "settings": {
+    "executionOrder": "v1",
+    "binaryMode": "separate"
+  },
+  "meta": {
+    "templateCredsSetupCompleted": false
+  },
+  "nodeGroups": [],
+  "pinData": {},
+  "tags": []
+}

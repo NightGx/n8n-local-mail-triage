@@ -1,0 +1,117 @@
+#!/bin/sh
+# ==============================================================================
+# arch-wol-agent - Least-privilege SSH forced-command dispatcher for Arch Linux.
+# Install at: /usr/local/bin/arch-wol-agent (chmod 755, owner root:root)
+# authorized_keys entry:
+#   command="/usr/local/bin/arch-wol-agent",no-port-forwarding,no-X11-forwarding,no-agent-forwarding ssh-ed25519 ...
+#
+# Allowed commands (via SSH_ORIGINAL_COMMAND or argv):
+#   probe [pattern]   Read-only GPU VRAM / load / game / excluded-process probe (no sudo)
+#   vram  [pattern]   Alias for probe
+#   shutdown          Invokes sudo /usr/local/bin/safe-wol-shutdown
+# ==============================================================================
+
+set -eu
+
+RAW_CMD="${SSH_ORIGINAL_COMMAND:-$*}"
+OLLAMA_PORT="${OLLAMA_PORT:-11434}"
+DEFAULT_EXCLUDE_PROCS="RocketLeague.exe"
+
+# Reject newlines or control characters
+case "$RAW_CMD" in
+    *"
+"*)
+        echo "ERROR: unsupported command" >&2
+        exit 1
+        ;;
+esac
+
+# Disable globbing before word-splitting
+set -f
+# shellcheck disable=SC2086
+set -- $RAW_CMD
+set +f
+
+CMD="${1:-}"
+ARG="${2:-}"
+EXTRA="${3:-}"
+
+if [ -n "$EXTRA" ]; then
+    echo "ERROR: unsupported command" >&2
+    exit 1
+fi
+
+run_probe() {
+    GPU_EXCL_PAT="${1:-$DEFAULT_EXCLUDE_PROCS}"
+    if [ -n "$GPU_EXCL_PAT" ]; then
+        if ! printf '%s\n' "$GPU_EXCL_PAT" | grep -Eq '^[A-Za-z0-9._|-]+$'; then
+            echo "ERROR: invalid exclude pattern" >&2
+            exit 1
+        fi
+    fi
+
+    DEV=""
+    for d in /sys/class/drm/card*/device; do
+        if [ -r "$d/mem_info_vram_total" ]; then
+            DEV="$d"
+            break
+        fi
+    done
+    if [ -z "$DEV" ]; then
+        echo "ERROR: no readable DRM VRAM sysfs device found" >&2
+        exit 3
+    fi
+
+    VT="$(cat "$DEV/mem_info_vram_total")"
+    VU="$(cat "$DEV/mem_info_vram_used")"
+    B1="$(cat "$DEV/gpu_busy_percent" 2>/dev/null || echo 0)"
+    sleep 0.2
+    B2="$(cat "$DEV/gpu_busy_percent" 2>/dev/null || echo 0)"
+    sleep 0.2
+    B3="$(cat "$DEV/gpu_busy_percent" 2>/dev/null || echo 0)"
+    BUSY="$(( (B1 + B2 + B3) / 3 ))"
+
+    GAME=false
+    if pgrep -x "gamescope|reaper|wine64-preloader" >/dev/null 2>&1; then
+        GAME=true
+    fi
+
+    EXCL=false
+    if [ -n "$GPU_EXCL_PAT" ]; then
+        export GPU_EXCL_PAT
+        if ps -eo pid=,ppid=,args= 2>/dev/null | awk -v me="$$" -v par="$PPID" '
+            BEGIN { lpat = tolower(ENVIRON["GPU_EXCL_PAT"]) }
+            $1 == me || $2 == me || $1 == par { next }
+            tolower($0) ~ lpat { found = 1; exit }
+            END { exit !found }
+        '; then
+            EXCL=true
+        fi
+    fi
+
+    OV=0
+    if command -v python3 >/dev/null 2>&1; then
+        OV="$(python3 -c 'import json,sys,urllib.request; d=json.loads(urllib.request.urlopen("http://127.0.0.1:" + sys.argv[1] + "/api/ps", timeout=2).read().decode()); print(sum(int(m.get("size_vram",0)) for m in d.get("models",[]))//1048576)' "$OLLAMA_PORT" 2>/dev/null || echo 0)"
+    elif command -v curl >/dev/null 2>&1; then
+        OV="$(curl -sf --max-time 2 "http://127.0.0.1:${OLLAMA_PORT}/api/ps" | grep -o '"size_vram":[0-9]*' | awk -F: '{s+=$2} END {print int(s/1048576)}' 2>/dev/null || echo 0)"
+    fi
+
+    echo "$((VT / 1048576)) $((VU / 1048576)) ${OV:-0} ${BUSY:-0} $GAME $EXCL"
+}
+
+case "$CMD" in
+    probe|vram)
+        run_probe "$ARG"
+        ;;
+    shutdown)
+        if [ -n "$ARG" ]; then
+            echo "ERROR: unsupported command" >&2
+            exit 1
+        fi
+        exec sudo /usr/local/bin/safe-wol-shutdown
+        ;;
+    *)
+        echo "ERROR: unsupported command" >&2
+        exit 1
+        ;;
+esac

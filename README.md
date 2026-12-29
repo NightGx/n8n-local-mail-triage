@@ -42,8 +42,14 @@ flowchart TD
         E -->|"URGENT"| G["SSH: sudo /opt/n8n-stack/arch-power.sh wake"]
 
         G --> H{"Ping OK but SSH (22) & Ollama (11434) closed?"}
-        H -->|"Yes after DUALBOOT_GRACE_SEC (Windows 11)"| I["Exit code 2 (Dual-boot detected, non-blocking abort)"]
-        H -->|"No: Arch Linux + Ollama ready (code 0)"| J["Tier 2: HTTP POST Arch :11434/api/chat (qwen3:14b, num_ctx: 4096, think: false)"]
+        H -->|"Yes after DUALBOOT_GRACE_SEC (Windows 11)"| I["Exit code 2 -> ARCH_POWER_JSON tier=local"]
+        H -->|"No: Arch Linux + Ollama ready (code 0)"| P1["SSH forced-command: arch-wol-agent probe (VRAM + game + RocketLeague.exe)"]
+        I --> SW1["Select/Switch Security Tier (14b / 7b / local)"]
+        P1 --> SW1
+        SW1 -->|"14b (qwen3:14b, think: false)"| J["Tier 2: Arch :11434/api/chat (14B -> error fallback 7B -> 3B)"]
+        SW1 -->|"7b (qwen2.5:7b)"| J
+        SW1 -->|"local (qwen2.5:3b)"| J2["Tier 1: Debian ollama-server:11434/api/chat (0% Arch GPU)"]
+        J2 --> K
 
         J --> K{"If: alerte_discord_requise === true?"}
         K -->|"true (Suspicious login or critical event)"| L["Real-Time Discord Webhook Node (Embed #E74C3C, On Error: Continue)"]
@@ -55,7 +61,6 @@ flowchart TD
         F3 --> Z1
         F4 --> Z1
         F5 --> Z1
-        I --> Z1
         M --> Z1
     end
 
@@ -64,12 +69,17 @@ flowchart TD
         ROT --> R["Read .processing + keep only entries from the last 24h (Node.js fs)"]
         R -->|"Empty / No recent entries"| X["Delete .processing & Exit Cleanly (Skip Digest)"]
         R -->|"Entries Present"| GRP["Group by Category: alert, news, promo, facture, jeux, deleted"]
-        GRP --> W2["Wake Up (WoL): arch-power.sh wake"]
-        W2 --> LLM["Ollama Synthesis: Try qwen3:14b (12 GB VRAM)"]
-        LLM -->|"VRAM Saturated (Active Gaming) / OOM Error"| FB["Automatic Fallback: qwen2.5:7b -> qwen2.5:3b"]
-        LLM -->|"Success"| SD2["Shutdown (WoL): arch-power.sh shutdown (Aborts if user active, game running or media playing)"]
-        FB --> SD2
-        SD2 --> EMB["Format Rich Discord Digest Embed (All 6 Categories + ✅/⚠️ Alert Status)"]
+        GRP --> W2["Wake Up (WoL): arch-power.sh wake + arch-wol-agent probe"]
+        W2 --> SW2["Select/Switch Model Tier (14b / 7b / local)"]
+        SW2 -->|"14b"| LLM["Arch qwen3:14b (think: false, num_ctx: 4096)"]
+        SW2 -->|"7b"| FB1["Arch qwen2.5:7b (num_ctx: 4096)"]
+        SW2 -->|"local"| FB2["Debian ollama-server qwen2.5:3b (0% Arch GPU)"]
+        LLM -->|"Error / OOM"| FB1
+        FB1 -->|"Error / OOM"| FB2
+        LLM -->|"Success"| SD2["Shutdown (WoL): arch-power.sh shutdown (arch-wol-agent -> safe-wol-shutdown)"]
+        FB1 --> SD2
+        FB2 --> SD2
+        SD2 --> EMB["Format Rich Discord Digest Embed (Direct node refs, 6 Categories, ✅/⚠️)"]
         EMB --> DISC2["Post Daily Digest Embed to Discord Webhook"]
         DISC2 --> PURGE["Cleanup Digest: delete daily_emails.jsonl.processing"]
     end
@@ -120,15 +130,18 @@ Each processed email appends one single-line JSON object to `/data/digest/daily_
 
 ## Automatic VRAM Fallback & Gaming Coexistence
 
-The Tier 2 Arch Linux workstation runs a **12 GB VRAM AMD RX 6750 XT** (`qwen3:14b` consumes roughly `9.3 GB` VRAM with `num_ctx: 4096`). If the workstation is already online for a gaming session when the evening `Daily Mail Digest` runs, loading `qwen3:14b` alongside a 3D game can trigger a VRAM allocation failure or memory pressure.
+The Tier 2 Arch Linux workstation runs a **12 GB VRAM AMD RX 6750 XT** (`qwen3:14b` consumes roughly `9.3 GB` VRAM with `num_ctx: 4096`). Both **Workflow 1** (`URGENT` security checks) and **Workflow 2** (`Daily Mail Digest`) perform **proactive GPU probing before loading any model** so an active game or compositor is never crashed by VRAM exhaustion:
 
-Workflow 2 handles this transparently:
-
-1. **Primary Attempt (`qwen3:14b`):** Sends the grouped digest synthesis request to the Tier 2 Ollama endpoint (`http://<ARCH_IP>:11434/api/chat`).
-2. **Automatic Fallback Chain (`qwen2.5:7b` → `qwen2.5:3b`):** If `qwen3:14b` returns an HTTP error, VRAM OOM failure, or times out (or if Tier 2 is unavailable in Windows 11 dual-boot), Workflow 2 automatically falls back to a lighter model (`qwen2.5:7b`, then `qwen2.5:3b` locally on Tier 1 if needed) so the evening Discord digest is still delivered reliably.
-3. **Desktop Responsiveness & Power Guard:**
-   - `systemd/ollama-override.conf` sets `OLLAMA_MAX_LOADED_MODELS=1`, `Nice=15`, `CPUSchedulingPolicy=batch`, and `IOSchedulingClass=idle` so model loads never starve an active **Hyprland/Wayland** session.
-   - At the end of Workflow 2, `Shutdown (WoL)` runs `scripts/arch-power.sh shutdown`, which executes `/usr/local/bin/safe-wol-shutdown` and aborts cleanly (`ABORT_HYPRLAND_ACTIVE`, `ABORT_GAME_ACTIVE`, `ABORT_AUDIO_PLAYING`) unless the user has been idle for 4 minutes with no game running and no media playing.
+1. **Read-Only GPU Probe (`arch-wol-agent probe`):** Right after `arch-power.sh wake` confirms Ollama is reachable, it calls the forced-command SSH dispatcher `arch-wol-agent probe [pattern]` (no `sudo` on Arch). The probe reads `/sys/class/drm/card*/device/mem_info_vram_{total,used}`, adds back Ollama's currently loaded `size_vram` from `/api/ps` (so resident models never self-block), averages 3 samples of `gpu_busy_percent` (0.2 s apart), checks active game processes (`gamescope`, `reaper`, `wine64-preloader`), and checks excluded processes via `GPU_EXCLUDE_PROCS` (default: `RocketLeague.exe`, case-insensitive, matched via `ENVIRON` with self-match filtering).
+2. **Wallpaper-Engine-Safe 3-Tier Decision (`ARCH_POWER_JSON`):**
+   - **Excluded process running** (e.g., `RocketLeague.exe`) → **`local`** (`reason: "excluded_process_active"`, zero Arch GPU usage, zero FPS impact).
+   - **No game running** *(animated desktop / Wallpaper Engine keeps `gpu_busy_percent` elevated, so load is ignored here)*: `vram_free_mb >= 9800` (`VRAM_MIN_14B_MB`) → **`14b`** (`qwen3:14b`); `>= 6800` (`VRAM_MIN_7B_MB`) → **`7b`** (`qwen2.5:7b`); otherwise → **`local`**.
+   - **Non-excluded game running**: `vram_free_mb >= 6800` **and** `gpu_busy_percent < 75` (`GPU_BUSY_MAX_GAME_PCT`) → **`7b`** (`ok_7b_light_game`); otherwise → **`local`** (`game_vram_low` or `game_gpu_busy`).
+   - **Dual-boot Windows 11, timeout, or failed SSH probe** → **`local`**.
+3. **Runtime Cascade Fallback (`14b` → `7b` → `3b`):** If a selected Arch model still errors or times out at runtime, `continueErrorOutput` automatically cascades to `qwen2.5:7b` (Arch) and then `qwen2.5:3b` (`http://ollama-server:11434`, local Debian CPU).
+4. **ROCm Fix, Desktop Responsiveness & Power Guard:**
+   - `systemd/ollama-override.conf` sets `HSA_OVERRIDE_GFX_VERSION=10.3.0` (required on AMD RX 6750 XT / Navi 22 `gfx1031` to prevent `ROCm error: device kernel image is invalid`), plus `OLLAMA_MAX_LOADED_MODELS=1`, `Nice=15`, `CPUSchedulingPolicy=batch`, and `IOSchedulingClass=idle` so model loads never starve an active **Hyprland/Wayland** session.
+   - At the end of both workflows, `Shutdown (WoL)` runs `arch-power.sh shutdown` → `arch-wol-agent shutdown` → `sudo /usr/local/bin/safe-wol-shutdown`, which aborts cleanly (`ABORT_LOCK_FILE`, `ABORT_HYPRLAND_ACTIVE`, `ABORT_GAME_ACTIVE`, `ABORT_AUDIO_PLAYING`) unless the user has been idle for 4 minutes with no game running and no media playing.
 
 ---
 
@@ -190,9 +203,21 @@ On the headless Debian 13 server (Ryzen 5 5500 CPU), KV-cache slot reuse (`cache
   - Tier 1 sets `OLLAMA_NUM_PARALLEL=1` so burst email arrivals queue cleanly without thrashing CPU threads.
 - **JSONL Buffer Integrity & Rotation Order:** Workflow 1 appends atomically per item, while Workflow 2 atomically rotates the buffer to `daily_emails.jsonl.processing` before reading it, filters the last 24 hours, and only deletes the `.processing` file after the evening Discord embed returns HTTP 2xx—preventing silent data loss if Ollama or Discord is temporarily unreachable.
 - **VRAM Fallback & Gaming Coexistence:** `qwen3:14b` synthesis automatically degrades to `qwen2.5:7b` / `qwen2.5:3b` if GPU memory is contended by an active game, ensuring the daily digest always completes without crashing the desktop session.
+- **Symlink-Safe `.env` & SSH Hardening (`scripts/arch-power.sh`):**
+  - Resolves symlinks with `readlink -f "${BASH_SOURCE[0]}"` before searching `${SCRIPT_DIR}/.env` and `${SCRIPT_DIR}/../.env` (preventing failures when invoked via `/opt/n8n-stack/arch-power.sh`).
+  - Checks SSH `rc=255` output for auth/connection errors (`Permission denied`, `Host key verification failed`, `Connection refused`, etc.) so failed SSH sessions return `exit 1` instead of being mistaken for an immediate `poweroff` disconnect.
+- **Least-Privilege SSH Dispatcher (`scripts/arch-wol-agent`):**
+  - Enforced via `authorized_keys` `command="/usr/local/bin/arch-wol-agent",no-port-forwarding,no-X11-forwarding,no-agent-forwarding`.
+  - Allows only two strict commands via `$SSH_ORIGINAL_COMMAND`: read-only `probe [pattern]` / `vram [pattern]` (strictly validated regex `^[A-Za-z0-9._|-]+$`, zero `sudo`) and `shutdown` (strictly no extra arguments, executes `sudo /usr/local/bin/safe-wol-shutdown`).
+- **Docker DNS Boot-Order Resilience (Tier 1 Debian):**
+  - When `docker.service` starts before DHCP/Tailscale finishes at boot, Docker can fall back to `ExtServers: [host(127.0.0.1)]`, causing `EAI_AGAIN` inside `n8n` and silent IMAP trigger deactivation. Setting explicit upstream DNS in `/etc/docker/daemon.json` and ordering `docker.service` after `network-online.target` and `tailscaled.service` prevents this permanently.
+- **IMAP TLS & n8n Sandbox Hardening:**
+  - All 5 IMAP TLS Code nodes use a line-buffered (`\r\n`) parser with `rejectUnauthorized: true`, `servername: host`, a `settled` guard, tagged `A<n> OK`/`NO`/`BAD` matching, and safe `process` detection (`typeof process !== 'undefined' && process.env ? process.env : {}`) so they work even when `N8N_BLOCK_ENV_ACCESS_IN_NODE` is not explicitly `false`.
+  - `JSON to summary workflow` reads `mailData.textPlain || mailData.text || mailData.textHtml || mailData.html` and verifies `!discordItems.some((i) => Boolean(i.json?.error))` so failed webhook calls under `continueRegularOutput` never record a false `notified_realtime: true`.
+  - `Format Discord Digest Embed` uses direct `$('<Node Name>').first()` lookups (instead of dynamic helper strings) so n8n auto-renaming on import never breaks references.
 - **Workstation Anti-Freeze & Least-Privilege Shutdown:**
-  - `systemd/ollama-override.conf` applies `Nice=15`, `CPUSchedulingPolicy=batch`, `IOSchedulingClass=idle`, and `OLLAMA_MAX_LOADED_MODELS=1` on Arch Linux so loading the `9.3 GB` `qwen3:14b` weights never freezes an active **Hyprland/Wayland** desktop session.
-  - Instead of granting broad passwordless poweroff rights, Debian only holds a scoped sudoers entry (`<user> ALL=(ALL) NOPASSWD: /usr/local/bin/safe-wol-shutdown`). `scripts/safe-wol-shutdown` aborts cleanly (`exit 0`) on a manual lock file (`/tmp/no-auto-shutdown`), or—while the auto-login `Hyprland` session runs—if the user was active within the last 4 minutes (`/tmp/hypr-user-idle` managed by a `hypridle` 240s listener), a game is running (`gamescope`, `reaper`, `wine64-preloader`), or an MPRIS player reports `Playing` (`playerctl -a status` on the desktop user's D-Bus session; ALSA/PipeWire states are not used because browsers keep silent streams `RUNNING`).
+  - `systemd/ollama-override.conf` applies `HSA_OVERRIDE_GFX_VERSION=10.3.0`, `Nice=15`, `CPUSchedulingPolicy=batch`, `IOSchedulingClass=idle`, and `OLLAMA_MAX_LOADED_MODELS=1` on Arch Linux so ROCm runs reliably on RX 6750 XT (`Navi 22 / gfx1031`) and loading `qwen3:14b` never freezes an active **Hyprland/Wayland** desktop session.
+  - Instead of granting broad passwordless poweroff rights, Debian only holds a scoped sudoers entry (`<user> ALL=(ALL) NOPASSWD: /usr/local/bin/safe-wol-shutdown`) reachable only through `arch-wol-agent shutdown`. `scripts/safe-wol-shutdown` aborts cleanly (`exit 0`) on a manual lock file (`/tmp/no-auto-shutdown`), or—while the auto-login `Hyprland` session runs—if the user was active within the last 4 minutes (`/tmp/hypr-user-idle` managed by a `hypridle` 240s listener), a game is running (`gamescope`, `reaper`, `wine64-preloader`), or an MPRIS player reports `Playing` (`playerctl -a status` on the desktop user's D-Bus session; ALSA/PipeWire states are not used because browsers keep silent streams `RUNNING`).
 
 ---
 
@@ -211,10 +236,11 @@ n8n-local-mail-triage/
 │       ├── 03-discord-security-embed.png
 │       └── 04-infrastructure-terminal.png  # (Add V2 Daily Mail Digest screenshots here when captured)
 ├── scripts/
-│   ├── arch-power.sh                       # WoL wake/status/shutdown controller with Dual-Boot detection
+│   ├── arch-power.sh                       # WoL wake/status/probe/shutdown controller with Dual-Boot & VRAM tiering
+│   ├── arch-wol-agent                      # Forced-command SSH dispatcher on Arch (read-only probe + shutdown)
 │   └── safe-wol-shutdown                   # Arch Linux shutdown guard (idle, games, MPRIS media & lockfile)
 ├── systemd/
-│   └── ollama-override.conf                # Arch Linux systemd drop-in for CPU/IO/VRAM throttling
+│   └── ollama-override.conf                # Arch Linux systemd drop-in (ROCm gfx override, CPU/IO/VRAM throttling)
 └── workflows/
     ├── mail-triage-workflow.json           # Workflow 1: Real-time IMAP triage + JSONL logger (sanitized)
     └── daily-mail-digest-workflow.json     # Workflow 2: Evening Daily Mail Digest + VRAM fallback (sanitized)
@@ -263,6 +289,25 @@ chmod +x /opt/n8n-stack/scripts/arch-power.sh
 ln -sf /opt/n8n-stack/scripts/arch-power.sh /opt/n8n-stack/arch-power.sh
 ```
 
+Harden Docker DNS against fast-boot race conditions with DHCP / Tailscale:
+
+```bash
+sudo tee /etc/docker/daemon.json >/dev/null <<'EOF'
+{
+  "dns": ["1.1.1.1", "9.9.9.9"]
+}
+EOF
+
+sudo mkdir -p /etc/systemd/system/docker.service.d
+sudo tee /etc/systemd/system/docker.service.d/wait-network.conf >/dev/null <<'EOF'
+[Unit]
+After=network-online.target tailscaled.service
+Wants=network-online.target
+EOF
+
+sudo systemctl daemon-reload && sudo systemctl restart docker
+```
+
 ### 2. Tier 2 Setup (Arch Linux Workstation)
 
 1. **Enable Wake-on-LAN** in UEFI/BIOS (*Resume by PCI-E Device*) and persist `Wake-on: g` via NetworkManager:
@@ -280,11 +325,16 @@ ln -sf /opt/n8n-stack/scripts/arch-power.sh /opt/n8n-stack/arch-power.sh
    ollama pull qwen2.5:7b
    ollama pull qwen2.5:3b
    ```
-3. **Install the shutdown guard** and scoped sudoers rule:
+3. **Install the shutdown guard, SSH dispatcher, and scoped sudoers rule:**
    ```bash
    sudo install -m 755 -o root -g root scripts/safe-wol-shutdown /usr/local/bin/safe-wol-shutdown
+   sudo install -m 755 -o root -g root scripts/arch-wol-agent /usr/local/bin/arch-wol-agent
    echo "archuser ALL=(ALL) NOPASSWD: /usr/local/bin/safe-wol-shutdown" | sudo tee /etc/sudoers.d/safe-wol-shutdown
    sudo chmod 440 /etc/sudoers.d/safe-wol-shutdown
+   ```
+   Restrict the Debian SSH public key in `~/.ssh/authorized_keys` to `arch-wol-agent`:
+   ```text
+   command="/usr/local/bin/arch-wol-agent",no-port-forwarding,no-X11-forwarding,no-agent-forwarding ssh-ed25519 ...
    ```
 
 ### 3. Import & Configure the n8n Workflows
@@ -307,7 +357,10 @@ ln -sf /opt/n8n-stack/scripts/arch-power.sh /opt/n8n-stack/arch-power.sh
 # Check workstation status (0 = Ollama ready, 1 = offline, 2 = Windows 11 dual-boot)
 ./scripts/arch-power.sh status
 
-# Wake Arch Linux and wait for Ollama (exits 2 cleanly if Windows 11 is active)
+# Probe GPU VRAM, conditional game load & excluded processes (outputs ARCH_POWER_JSON)
+./scripts/arch-power.sh probe
+
+# Wake Arch Linux, wait for Ollama, and emit ARCH_POWER_JSON tier (exits 2 cleanly on Windows 11)
 ./scripts/arch-power.sh wake
 
 # Trigger conditional shutdown (aborts cleanly if user active, game running or media playing)
